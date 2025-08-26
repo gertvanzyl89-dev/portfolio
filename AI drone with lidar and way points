@@ -1,0 +1,301 @@
+import airsim, time, numpy as np, random, math, sys
+
+# ── constants ─────────────────────────────────────────────
+VEHICLE     = "Drone1"
+ALTITUDE    = -5.0             # Z value (negative = above ground)
+FWD_SPEED   = 2.0              # normal forward speed
+STEP_TIME   = 1.5              # duration of each “stride” (s)
+SAFE_DIST   = 2.0              # obstacle-trigger distance (m)
+WORLD_LIMIT = 75.0             # keeps drone inside a 150 m × 150 m box
+
+Y_TOL       = 1.5              # LiDAR corridor half-width (m)
+SELF_TOL    = 0.7              # ignore points closer than the drone’s own body
+
+# ── Bug 2 params ──────────────────────────────────────────
+GOAL_TOL       = 1.0           # radius for “goal reached”
+MLINE_TOL      = 0.8           # how close to M-line counts as “on” it (base)
+LEAVE_EPS      = 0.2           # must be this much closer to goal before leaving wall
+WALL_FWD_SPEED = 1.0           # slower speed when wall-following
+MAX_STEPS      = 2000          # global safety stop
+
+# ── Lawn-mower exploration box ───────────────────────────
+EXP_MIN        = np.array([-50.0, -50.0])
+EXP_MAX        = np.array([ 50.0,  50.0])
+SWEEP_SPACING  = 5.0
+
+# ── Wall-follow side-control ─────────────────────────────
+STANDOFF          = 1.2
+SIDE_X_MIN        = -0.5
+SIDE_X_MAX        =  1.5
+KP_TURN           = 25.0
+TURN_MAX_DEG      = 15.0
+ANG_TOL_DEG       = 12.0
+WALL_TICKS_ESC    = 60
+NO_PROGRESS_TICKS = 25
+NO_PROGRESS_DIST  = 0.4
+# ---------------------------------------------------------
+
+# ── client init ───────────────────────────────────────────
+client = airsim.MultirotorClient()
+client.confirmConnection()
+print("Connected")
+
+# ── helper functions ─────────────────────────────────────
+def state():
+    return client.getMultirotorState(vehicle_name=VEHICLE)
+
+def yaw_deg() -> float:
+    _, _, y = airsim.to_eularian_angles(state().kinematics_estimated.orientation)
+    return float(math.degrees(y))          # ensure native float
+
+def move_rel(speed: float, dur: float) -> None:
+    ang = math.radians(yaw_deg())
+    vx, vy = float(speed * math.cos(ang)), float(speed * math.sin(ang))
+    client.moveByVelocityZAsync(vx, vy, ALTITUDE, dur, vehicle_name=VEHICLE).join()
+
+def rotate_abs(delta) -> None:
+    """Yaw by Δ° relative to current heading (delta can be any numeric type)."""
+    new_yaw = float(yaw_deg() + float(delta))   # force native float for RPC
+    client.rotateToYawAsync(new_yaw, vehicle_name=VEHICLE).join()
+
+def get_lidar_points():
+    d = client.getLidarData(vehicle_name=VEHICLE)
+    if len(getattr(d, "point_cloud", [])) < 3:
+        return None
+    return np.array(d.point_cloud, dtype=np.float32).reshape(-1, 3)
+
+def front_lidar() -> float:
+    pts = get_lidar_points()
+    if pts is None:
+        return float("inf")
+    hits = [
+        np.linalg.norm(p[:2])
+        for p in pts
+        if p[0] > 0 and abs(p[1]) < Y_TOL and np.linalg.norm(p[:2]) > SELF_TOL
+    ]
+    return float(min(hits)) if hits else float("inf")
+
+def closest_front_point():
+    pts = get_lidar_points()
+    if pts is None:
+        return None
+    f_pts = [p for p in pts if p[0] > 0 and np.linalg.norm(p[:2]) > SELF_TOL]
+    if not f_pts:
+        return None
+    p = min(f_pts, key=lambda q: np.linalg.norm(q[:2]))
+    return float(p[0]), float(p[1])
+
+def side_distances():
+    pts = get_lidar_points()
+    if pts is None:
+        return float("inf"), float("inf")
+    left  = [abs(p[1]) for p in pts if (p[1] > 0) and (SIDE_X_MIN <= p[0] <= SIDE_X_MAX) and np.linalg.norm(p[:2]) > SELF_TOL]
+    right = [abs(p[1]) for p in pts if (p[1] < 0) and (SIDE_X_MIN <= p[0] <= SIDE_X_MAX) and np.linalg.norm(p[:2]) > SELF_TOL]
+    return (float(min(left))  if left  else float("inf"),
+            float(min(right)) if right else float("inf"))
+
+def land_clean():
+    try:
+        client.landAsync(vehicle_name=VEHICLE).join()
+    except Exception:
+        pass
+    try:
+        client.armDisarm(False, vehicle_name=VEHICLE)
+    except Exception:
+        pass
+    try:
+        client.enableApiControl(False, vehicle_name=VEHICLE)
+    except Exception:
+        pass
+    print("Landed & disarmed.")
+
+def get_pos2():
+    p = state().kinematics_estimated.position
+    return np.array([p.x_val, p.y_val], dtype=np.float64)
+
+def dist(a, b) -> float:
+    return float(np.linalg.norm(a - b))
+
+def point_line_distance(p, a, b) -> float:
+    ba = b - a
+    pa = p - a
+    n  = np.linalg.norm(ba)
+    if n == 0.0:
+        return dist(p, a)
+    area2 = abs(ba[0]*pa[1] - ba[1]*pa[0])
+    return float(area2 / n)
+
+def on_mline(p, a, b, tol) -> bool:
+    return point_line_distance(p, a, b) <= tol
+
+def normalize_angle_deg(a) -> float:
+    return float((a + 180.0) % 360.0 - 180.0)
+
+def yaw_to_goal_deg(pos, goal) -> float:
+    vec = goal - pos
+    return float(math.degrees(math.atan2(vec[1], vec[0])))
+
+def los_clear_to_goal(pos, goal, ang_tol_deg=ANG_TOL_DEG, margin=1.0) -> bool:
+    pts = get_lidar_points()
+    if pts is None:
+        return False
+    d_goal = dist(pos, goal)
+    if d_goal <= 0.3:
+        return True
+    yaw_rel = normalize_angle_deg(yaw_to_goal_deg(pos, goal) - yaw_deg())
+    ang_tol = math.radians(ang_tol_deg)
+    best = float("inf")
+    for p in pts:
+        rng = np.linalg.norm(p[:2])
+        if rng <= SELF_TOL:
+            continue
+        ang = math.atan2(p[1], p[0])
+        diff = (ang - math.radians(yaw_rel) + math.pi) % (2*math.pi) - math.pi
+        if abs(diff) <= ang_tol:
+            best = min(best, rng)
+    return best > (d_goal - margin)
+
+# ── flight init ───────────────────────────────────────────
+client.enableApiControl(True, vehicle_name=VEHICLE)
+client.armDisarm(True,      vehicle_name=VEHICLE)
+client.takeoffAsync(        vehicle_name=VEHICLE).join()
+time.sleep(1)
+
+start_pos = get_pos2()
+
+# ── build lawn-mower waypoint list ───────────────────────
+waypoints = []
+sweep_dir = 1
+y = EXP_MIN[1]
+while y <= EXP_MAX[1]:
+    x_target = EXP_MAX[0] if sweep_dir == 1 else EXP_MIN[0]
+    waypoints.append(np.array([x_target, y], dtype=np.float64))
+    sweep_dir *= -1
+    y += SWEEP_SPACING
+waypoints.append(start_pos.copy())
+current_goal = waypoints.pop(0)
+
+print(f"Start @ {start_pos}, first goal @ {current_goal}")
+
+# ── state-machine vars ───────────────────────────────────
+MODE_GO_TO_GOAL  = "GO_TO_GOAL"
+MODE_WALL_FOLLOW = "WALL_FOLLOW"
+
+mode = MODE_GO_TO_GOAL
+hit_point = None
+best_leave_dist = None
+follow_side = None
+wall_ticks = 0
+progress_anchor = None
+steps = 0
+
+print("Bug-2 lawn-mower starting …")
+try:
+    while steps < MAX_STEPS:
+        steps += 1
+        pos = get_pos2()
+
+        # boundary guard
+        if abs(pos[0]) > WORLD_LIMIT or abs(pos[1]) > WORLD_LIMIT:
+            rotate_abs(180)
+            continue
+
+        # goal check
+        if dist(pos, current_goal) < GOAL_TOL:
+            if waypoints:
+                current_goal = waypoints.pop(0)
+                start_pos    = pos.copy()
+                mode = MODE_GO_TO_GOAL
+                hit_point = best_leave_dist = None
+                follow_side = None
+                wall_ticks = 0
+                progress_anchor = None
+                continue
+            else:
+                break
+
+        # collision recovery
+        if state().collision.has_collided:
+            move_rel(-2, 1.0)
+            rotate_abs(random.choice([-120, -90, 90, 120]))
+            mode = MODE_GO_TO_GOAL
+            hit_point = None
+            follow_side = None
+            time.sleep(0.3)
+            continue
+
+        f_dist = front_lidar()
+        d_goal = dist(pos, current_goal)
+        mline_tol_now = max(MLINE_TOL, 0.02 * d_goal)
+
+        if mode == MODE_GO_TO_GOAL:
+            rotate_abs( normalize_angle_deg(yaw_to_goal_deg(pos, current_goal) - yaw_deg()) )
+            if f_dist < SAFE_DIST:
+                hit_point       = pos.copy()
+                best_leave_dist = d_goal
+                closest = closest_front_point()
+                follow_side = ('left' if (closest and closest[1] > 0) else
+                               'right' if closest else random.choice(['left', 'right']))
+                rotate_abs(90 if follow_side == 'left' else -90)
+                move_rel(WALL_FWD_SPEED, 0.8)
+                mode = MODE_WALL_FOLLOW
+                wall_ticks = 0
+                progress_anchor = pos.copy()
+                time.sleep(0.15)
+            else:
+                move_rel(FWD_SPEED, STEP_TIME)
+
+        elif mode == MODE_WALL_FOLLOW:
+            wall_ticks += 1
+            if progress_anchor is None:
+                progress_anchor = pos.copy()
+
+            left_d, right_d = side_distances()
+            sd = left_d if follow_side == 'left' else right_d
+
+            if not math.isfinite(sd) or sd > STANDOFF * 2.0:
+                rotate_abs(6.0 if follow_side == 'left' else -6.0)
+                move_rel(WALL_FWD_SPEED, 0.6)
+            else:
+                error = sd - STANDOFF
+                delta = max(-TURN_MAX_DEG, min(TURN_MAX_DEG, KP_TURN * error))
+                turn_cmd = delta if follow_side == 'left' else -delta
+                rotate_abs(turn_cmd)
+                if f_dist < SAFE_DIST * 0.9:
+                    rotate_abs(-25.0 if follow_side == 'left' else 25.0)
+                    move_rel(-0.6, 0.35)
+                else:
+                    move_rel(WALL_FWD_SPEED, 0.6)
+
+            if los_clear_to_goal(pos, current_goal, ANG_TOL_DEG, margin=1.0) and \
+               dist(pos, current_goal) < best_leave_dist - (LEAVE_EPS * 0.5):
+                mode = MODE_GO_TO_GOAL
+                hit_point = None
+                continue
+
+            if on_mline(pos, start_pos, current_goal, mline_tol_now) and \
+               dist(pos, current_goal) < best_leave_dist - LEAVE_EPS:
+                mode = MODE_GO_TO_GOAL
+                hit_point = None
+                continue
+
+            if wall_ticks % WALL_TICKS_ESC == 0:
+                move_rel(-1.5, 1.0)
+                follow_side = 'right' if follow_side == 'left' else 'left'
+                rotate_abs(random.choice([-140, -120, 120, 140]))
+
+            if wall_ticks % NO_PROGRESS_TICKS == 0:
+                if dist(pos, progress_anchor) < NO_PROGRESS_DIST:
+                    move_rel(-1.2, 0.6)
+                    rotate_abs(random.choice([-90, 90]))
+                    progress_anchor = pos.copy()
+                else:
+                    progress_anchor = pos.copy()
+
+        time.sleep(0.15)
+
+except KeyboardInterrupt:
+    pass
+
+land_clean()
+print("Done.")
